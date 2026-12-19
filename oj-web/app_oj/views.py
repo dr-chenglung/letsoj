@@ -1,7 +1,7 @@
 import os
 
 from django.http import JsonResponse
-from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.utils.timezone import now
@@ -733,73 +733,60 @@ def get_submission_result(request):
 
 @login_required(login_url="user_login")
 def get_contest_ranking(request, contest_id):
-    
-    
-    contest = Contest.objects.get(pk=contest_id)
 
-    # 如果競賽還沒開始或是不公開就不可以查看，必須檢查! 否則有安全疑慮
-    if (
-        not request.user.is_staff
-        and contest.status is ContestStatus.CONTEST_NOT_START
-        or not contest.is_public
+    contest = get_object_or_404(Contest, pk=contest_id)
+
+    # 學生不能看「還沒開始」或「不公開」的競賽排名；管理者一律可以看。
+    # 注意要加括號：and 會比 or 先算，少了括號會連管理者也被擋掉。
+    if not request.user.is_staff and (
+        contest.status == ContestStatus.CONTEST_NOT_START or not contest.is_public
     ):
         return redirect("contest_list")
 
-    # 排除管理者的ranking
-    staff = User.objects.filter(is_staff=True)
-    contest_ranks = (
+    # 排除管理者的ranking；排序（答對題數多、時間少者在前）由資料庫完成。
+    # list() 讓資料只查一次，後面的統計都用這份資料，不再回頭查資料庫。
+    contest_ranks = list(
         ContestRank.objects.filter(contest=contest)
         .select_related("submitted_by")
-        .exclude(submitted_by__in=staff)
+        .exclude(submitted_by__is_staff=True)
         .order_by("-accepted_count", "total_time")
     )
-    # 取得題目目前的編號，用於替換 qz_prblm_id，顯示在排名頁面。
+
+    # 一次查出本競賽所有題目的「目前題號」，做成對照表 {problem_id: 題號}。
     # 目的:原來的紀錄是提交當時的紀錄，若之後有修改題目順序，會依據最新的題目編號
+    # 依 Meta.ordering 排序；若同一題被重複加入競賽，取第一筆（原本寫法遇到這情況會直接出錯）。
+    current_prblm_ids = {}
+    for problem_id, seq_id in ContestProblem.objects.filter(contest=contest).values_list(
+        "problem_id", "id_prblm_in_contest"
+    ):
+        current_prblm_ids.setdefault(problem_id, seq_id)
+
     for userRecord in contest_ranks:
-        # 根據 contest_id + problem_id 查詢 ContestProblem，取得 id_prblm_in_contest 替換 qz_prblm_id
         for problem_id_str, submission in userRecord.submission_info.items():
-            problem_id = int(problem_id_str)
-            try:
-                contest_problem = ContestProblem.objects.get(
-                    contest=contest,
-                    problem_id=problem_id
-                )
-                # 用 id_prblm_in_contest (seq_id) 的值替換 qz_prblm_id
-                submission["qz_prblm_id"] = contest_problem.id_prblm_in_contest
-            except ContestProblem.DoesNotExist:
-                # 若未找到對應的 ContestProblem，保持原值不變
-                pass
-        
-        if (
-            userRecord.accepted_count != 0
-        ):  # 有提交成功才有時間紀錄 若無時間紀錄在網頁會顯示"未完成"
-            # 計算平均時間
+            # 查表取代逐題查資料庫；找不到對應題目時保持原值不變
+            seq_id = current_prblm_ids.get(int(problem_id_str))
+            if seq_id is not None:
+                submission["qz_prblm_id"] = seq_id
+
+        if userRecord.accepted_count != 0:
+            # 有提交成功才有時間紀錄 若無時間紀錄在網頁會顯示"未完成"
+            # 計算平均時間（分鐘）
+            # 千萬不要存回資料庫 total_time原始的時間是秒,此處轉為分鐘
             result = userRecord.total_time / 60 / userRecord.accepted_count
-            userRecord.total_time = round(result, 1) if result < 10 else round(result,1)
-
-            # q.total_time = round(q.total_time / 60 / q.accepted_count)
-        # q.save() # 千萬不要存回資料庫 total_time原始的時間是秒,此處轉為分鐘,若未提交成功,total_time=0,網頁會判斷為'未完成'
-
-    # from django.db.models import F
-    # contest_ranks.update(total_time=F('total_time') / F('accepted_count'))
+            userRecord.total_time = round(result, 1)
 
     # 計算答對題數的分布
-    accepted_counts = contest_ranks.values_list("accepted_count", flat=True)
-    grade_distribution = Counter(accepted_counts)
+    grade_distribution = Counter(r.accepted_count for r in contest_ranks)
 
     # 計算每題答對人數的分布 (只計算 is_ac 為 True 的情況)
-    problem_ids_ac = []
-    for rank in contest_ranks:
-        for submission in rank.submission_info.values():
-            # logger.info(submission)
-            if submission.get("is_ac"):
-                problem_ids_ac.append(submission.get("qz_prblm_id"))
-
-    problem_distribution_ac = Counter(problem_ids_ac)
+    problem_distribution_ac = Counter(
+        submission.get("qz_prblm_id")
+        for rank in contest_ranks
+        for submission in rank.submission_info.values()
+        if submission.get("is_ac")
+    )
     # 依據題號排序
     sorted_problem_distribution_ac = sorted(problem_distribution_ac.items())
-    # 依據答對人數排序
-    # sorted_problem_distribution_ac = sorted(problem_distribution_ac.items(), key=lambda x: x[1], reverse=True)
 
     content = {
         "contest_ranks": contest_ranks,
